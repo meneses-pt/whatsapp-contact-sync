@@ -2,7 +2,6 @@ import {
   Client,
   Contact,
   MessageMedia,
-  RemoteWebCacheOptions,
 } from "whatsapp-web.js";
 import { RateLimiter } from "limiter";
 
@@ -13,19 +12,24 @@ import { deleteFromCache, getFromCache } from "./cache";
 import { verifyPurchaseWAId } from "./payments";
 import { toE164Digits } from "./phone";
 
-const wwebVersion = "2.2407.3";
 const clientOptions = {
   puppeteer: {
     executablePath:
       process.env.RUNNING_IN_DOCKER === "true"
         ? "/usr/bin/chromium-browser"
         : undefined,
-    args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-gpu"],
+    // Docker's default 64MB /dev/shm is exhausted by a large WhatsApp Web
+    // session, crashing Chromium mid-sync. Use /tmp instead.
+    args: [
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
+    ],
   },
-  webVersionCache: {
-    type: "remote",
-    remotePath: `https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/${wwebVersion}.html`,
-  } as RemoteWebCacheOptions,
+  // Don't pin a WhatsApp Web version: archived versions get removed upstream,
+  // and whatsapp-web.js then silently falls back to live WhatsApp Web anyway.
+  webVersionCache: { type: "none" } as const,
 };
 
 export function initWhatsApp(id: string): Client {
@@ -41,7 +45,14 @@ export function initWhatsApp(id: string): Client {
     sendEvent(ws, EventType.WhatsAppConnecting);
   });
 
+  // WhatsApp Web can reload mid-session, making whatsapp-web.js emit "ready"
+  // again. Only the first one is the user authorizing; handling later ones would
+  // redirect the browser away from a sync that is still running.
+  let readyHandled = false;
+
   client.on("ready", async () => {
+    if (readyHandled) return;
+    readyHandled = true;
     let ws = getFromCache(id, "ws");
     const email = getFromCache(id, "email");
 
@@ -72,7 +83,16 @@ export function initWhatsApp(id: string): Client {
 
   client.on("auth_failure", (msg) => { });
 
-  client.initialize();
+  client.initialize().catch((e) => {
+    console.error(
+      "WhatsApp client initialization failed:",
+      e instanceof Error ? e.message : "Unknown error"
+    );
+    const ws = getFromCache(id, "ws");
+    deleteFromCache(id, "whatsapp");
+    client.destroy().catch(() => {});
+    sendEvent(ws, EventType.Redirect, "/contribute?show_error=true");
+  });
   return client;
 }
 
@@ -165,6 +185,27 @@ async function resolveProfilePicUrl(
   }, contactId);
 }
 
+/** The WhatsApp Web page is gone or unusable (crashed, reloading). */
+export class WhatsAppUnavailableError extends Error {}
+
+const PAGE_GONE =
+  /detached Frame|Execution context was destroyed|Target closed|Session closed|req is not a function|Cannot read properties of (null|undefined)/;
+
+// A single hung lookup (e.g. a malformed `0@c.us` contact) must not stall the
+// sync, or the idle WebSocket gets dropped.
+const LOOKUP_TIMEOUT_MS = 20_000;
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Profile picture lookup timed out after ${ms}ms`)),
+      ms
+    );
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
 const MAX_PROFILE_PIC_RETRIES = 3;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -178,6 +219,9 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * pulled ~100 photos per run before every remaining contact looked photo-less.
  * Pacing the requests and retrying a throttle with exponential backoff lets far
  * more contacts through before the run finishes.
+ *
+ * Throws WhatsAppUnavailableError if the WhatsApp page is unusable (crashed,
+ * reloading), so the caller can stop instead of skipping every remaining contact.
  */
 export async function downloadFile(
   client: Client,
@@ -191,8 +235,14 @@ export async function downloadFile(
 
     let result: ProfilePicResult;
     try {
-      result = await resolveProfilePicUrl(client, whatsappId);
+      result = await withTimeout(
+        resolveProfilePicUrl(client, whatsappId),
+        LOOKUP_TIMEOUT_MS
+      );
     } catch (e) {
+      if (PAGE_GONE.test((e as Error)?.message ?? "")) {
+        throw new WhatsAppUnavailableError((e as Error).message);
+      }
       console.error(`Failed to resolve profile picture for ${whatsappId}:`, (e as Error)?.message);
       return null;
     }

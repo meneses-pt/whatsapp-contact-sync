@@ -5,7 +5,7 @@ import { Client } from "whatsapp-web.js";
 
 import { EventType, SyncOptions } from "../../interfaces/api";
 import { listContacts, updateContactPhoto } from "./gapi";
-import { downloadFile, loadContacts } from "./whatsapp";
+import { downloadFile, loadContacts, WhatsAppUnavailableError } from "./whatsapp";
 import { sendEvent, sendMessageAndWait } from "./ws";
 import { SimpleContact } from "./interfaces";
 import { getFromCache, setInCache, deleteFromCache } from "./cache";
@@ -101,6 +101,8 @@ async function runSync(id: string, syncOptions: SyncOptions) {
   }
 
   let syncCount: number = 0;
+  let failedCount: number = 0;
+  let consecutiveUnavailable: number = 0;
   let photo: string | null = null;
 
   // The syncing user's own number tells us the default country to assume for
@@ -145,6 +147,7 @@ async function runSync(id: string, syncOptions: SyncOptions) {
         matched = true;
 
         photo = await downloadFile(whatsappClient, whatsappContactId, profilePicLimiter);
+        consecutiveUnavailable = 0;
         if (photo === null) {
           console.log(`[sync] SKIP ${label} — matched WhatsApp ${phoneNumber} but no profile photo available (none set or private)`);
           break;
@@ -191,7 +194,19 @@ async function runSync(id: string, syncOptions: SyncOptions) {
         break;
       }
     } catch (e) {
+      failedCount++;
       console.error(`Error syncing contact ${googleContact.id}:`, e);
+      // If WhatsApp itself is gone, stop and say so instead of "completing".
+      if (e instanceof WhatsAppUnavailableError && ++consecutiveUnavailable >= 3) {
+        emitProgress({
+          progress: (index / googleContacts.length) * 100,
+          syncCount,
+          totalContacts: googleContacts.length,
+          error: `Lost connection to WhatsApp after syncing ${syncCount} photos. Please restart the process.`,
+          isManualSync,
+        });
+        return;
+      }
     }
 
     if (!matched) {
@@ -211,6 +226,10 @@ async function runSync(id: string, syncOptions: SyncOptions) {
   emitProgress({
     progress: 100,
     syncCount: syncCount,
+    error:
+      failedCount > 0
+        ? `${failedCount} contact(s) could not be synced due to errors.`
+        : undefined,
   });
 
   const ws = currentWs();
