@@ -66,6 +66,36 @@ start() {
     wait $BACKEND_PID $FRONTEND_PID
 }
 
+# List a process and all its descendants (children first).
+process_tree() {
+    local PID=$1
+    local CHILD
+    for CHILD in $(pgrep -P "$PID" 2>/dev/null); do
+        process_tree "$CHILD"
+    done
+    echo "$PID"
+}
+
+# Stop a process together with everything it spawned. The PID files hold the
+# `npm run` process, which does not pass the signal on to the ts-node / vite
+# (and the backend's Chromium) it started, so killing it alone leaves those running.
+kill_tree() {
+    local PIDS
+    PIDS=$(process_tree "$1")
+    kill $PIDS 2>/dev/null || true
+    # Give them a moment to exit cleanly, then force any that are left.
+    for _ in 1 2 3 4 5; do
+        local ALIVE=""
+        local P
+        for P in $PIDS; do
+            kill -0 "$P" 2>/dev/null && ALIVE="$ALIVE $P"
+        done
+        [ -z "$ALIVE" ] && return 0
+        sleep 1
+    done
+    kill -9 $ALIVE 2>/dev/null || true
+}
+
 # Function to stop services
 stop() {
     echo -e "${YELLOW}Stopping services...${NC}"
@@ -74,7 +104,7 @@ stop() {
     if [ -f "$PID_FILE.backend" ]; then
         BACKEND_PID=$(cat "$PID_FILE.backend")
         if kill -0 "$BACKEND_PID" 2>/dev/null; then
-            kill "$BACKEND_PID"
+            kill_tree "$BACKEND_PID"
             echo -e "${GREEN}✓ Backend stopped (PID: $BACKEND_PID)${NC}"
         fi
         rm "$PID_FILE.backend"
@@ -84,7 +114,7 @@ stop() {
     if [ -f "$PID_FILE.frontend" ]; then
         FRONTEND_PID=$(cat "$PID_FILE.frontend")
         if kill -0 "$FRONTEND_PID" 2>/dev/null; then
-            kill "$FRONTEND_PID"
+            kill_tree "$FRONTEND_PID"
             echo -e "${GREEN}✓ Frontend stopped (PID: $FRONTEND_PID)${NC}"
         fi
         rm "$PID_FILE.frontend"
