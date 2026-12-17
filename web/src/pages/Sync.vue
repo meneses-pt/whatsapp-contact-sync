@@ -19,6 +19,7 @@ export default defineComponent({
     images: [] as string[],
     totalContactsPushed: false,
     errorMessage: undefined as string | undefined,
+    serverError: false,
     lastSyncReceived: null as number | null,
     showCoffeeButton: true,
     isManualSync: false as boolean | undefined,
@@ -66,6 +67,9 @@ export default defineComponent({
     },
 
     checkServerDisconnected() {
+      // Keep an error the server reported (e.g. lost connection to WhatsApp):
+      // it explains why progress stopped, unlike the generic message below.
+      if (this.serverError) return;
       // Display an error message if the server has disconnected.
       this.errorMessage =
         this.lastSyncReceived &&
@@ -88,6 +92,7 @@ export default defineComponent({
       this.syncProgress = progress.progress;
       this.syncCount = progress.syncCount;
       this.errorMessage = progress.error;
+      this.serverError = !!progress.error;
       this.isManualSync = progress.isManualSync;
       if (progress.image) {
         this.images.push(progress.image);

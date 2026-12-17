@@ -5,7 +5,12 @@ import { Client } from "whatsapp-web.js";
 
 import { EventType, SyncOptions } from "../../interfaces/api";
 import { listContacts, updateContactPhoto } from "./gapi";
-import { downloadFile, loadContacts, WhatsAppUnavailableError } from "./whatsapp";
+import {
+  downloadFile,
+  loadContacts,
+  waitForWhatsAppPage,
+  WhatsAppUnavailableError,
+} from "./whatsapp";
 import { sendEvent, sendMessageAndWait } from "./ws";
 import { SimpleContact } from "./interfaces";
 import { getFromCache, setInCache, deleteFromCache } from "./cache";
@@ -14,6 +19,12 @@ import { inferRegion, matchCandidates } from "./phone";
 // How long to keep a sync running after the client's websocket goes away, so a
 // page reload (which briefly drops and re-opens the socket) doesn't kill it.
 const DISCONNECT_GRACE_MS = 20000;
+
+// How long to wait for WhatsApp Web to come back after its page reloads
+// (WhatsApp Web updates itself mid-session) before giving up on the sync.
+const WHATSAPP_RECOVERY_MS = 2 * 60 * 1000;
+// How many times a single contact is retried after WhatsApp recovered.
+const MAX_CONTACT_ATTEMPTS = 3;
 
 const getGooglePhotoAsBase64 = async (googleContact: SimpleContact): Promise<string | null> => {
   if (!googleContact.photoUrl) {
@@ -102,7 +113,6 @@ async function runSync(id: string, syncOptions: SyncOptions) {
 
   let syncCount: number = 0;
   let failedCount: number = 0;
-  let consecutiveUnavailable: number = 0;
   let photo: string | null = null;
 
   // The syncing user's own number tells us the default country to assume for
@@ -132,80 +142,104 @@ async function runSync(id: string, syncOptions: SyncOptions) {
     // photo URL) would become an unhandled rejection that silently ends the
     // entire sync. Log it and move on to the next contact instead.
     let matched = false;
-    try {
-      for (const phoneNumber of googleContact.numbers) {
-        let whatsappContactId: string | undefined;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        for (const phoneNumber of googleContact.numbers) {
+          let whatsappContactId: string | undefined;
 
-        // Normalize the Google number and try it against the WhatsApp map along
-        // with country-specific legacy spellings (e.g. Brazil's extra '9',
-        // Mexico's mobile '1'), matching on the first candidate that hits.
-        for (const candidate of matchCandidates(phoneNumber, region)) {
-          whatsappContactId = whatsappContacts.get(candidate);
-          if (whatsappContactId) break;
-        }
-        if (!whatsappContactId) continue;
-        matched = true;
+          // Normalize the Google number and try it against the WhatsApp map along
+          // with country-specific legacy spellings (e.g. Brazil's extra '9',
+          // Mexico's mobile '1'), matching on the first candidate that hits.
+          for (const candidate of matchCandidates(phoneNumber, region)) {
+            whatsappContactId = whatsappContacts.get(candidate);
+            if (whatsappContactId) break;
+          }
+          if (!whatsappContactId) continue;
+          matched = true;
 
-        photo = await downloadFile(whatsappClient, whatsappContactId, profilePicLimiter);
-        consecutiveUnavailable = 0;
-        if (photo === null) {
-          console.log(`[sync] SKIP ${label} — matched WhatsApp ${phoneNumber} but no profile photo available (none set or private)`);
-          break;
-        }
-
-        await limiter.removeTokens(1);
-
-        if (isManualSync) {
-          const ws = currentWs();
-          if (!ws || ws.readyState !== WebSocket.OPEN) {
-            // Manual sync needs a live socket to ask the user; skip if none.
+          photo = await downloadFile(whatsappClient, whatsappContactId, profilePicLimiter);
+          if (photo === null) {
+            console.log(`[sync] SKIP ${label} — matched WhatsApp ${phoneNumber} but no profile photo available (none set or private)`);
             break;
           }
-          let message: any;
-          try {
-            const googlePhoto = await getGooglePhotoAsBase64(googleContact);
 
-            message = await sendMessageAndWait(ws,
-              EventType.SyncConfirm,
-              EventType.SyncPhotoConfirm,
-              {
-                existingPhoto: googlePhoto,
-                newPhoto: photo,
-                contactName: googleContact.name,
-              });
-          } catch (e) {
-            console.error("Error waiting for response message for manual sync confirmation", e);
+          await limiter.removeTokens(1);
+
+          if (isManualSync) {
+            const ws = currentWs();
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+              // Manual sync needs a live socket to ask the user; skip if none.
+              break;
+            }
+            let message: any;
+            try {
+              const googlePhoto = await getGooglePhotoAsBase64(googleContact);
+
+              message = await sendMessageAndWait(ws,
+                EventType.SyncConfirm,
+                EventType.SyncPhotoConfirm,
+                {
+                  existingPhoto: googlePhoto,
+                  newPhoto: photo,
+                  contactName: googleContact.name,
+                });
+            } catch (e) {
+              console.error("Error waiting for response message for manual sync confirmation", e);
+              continue;
+            }
+
+            if (message.accept) {
+              console.log(`[sync] UPDATE ${label} — manual sync accepted`);
+              await updateContactPhoto(gAuth, googleContact.id, photo);
+            } else {
+              console.log(`[sync] SKIP ${label} — manual sync rejected by user`);
+            }
+          } else {
+            console.log(`[sync] UPDATE ${label} — uploading WhatsApp photo`);
+            await updateContactPhoto(gAuth, googleContact.id, photo);
+          }
+
+          syncCount++;
+
+          break;
+        }
+        break;
+      } catch (e) {
+        // WhatsApp Web reloaded under us (e.g. a self-update): whatsapp-web.js
+        // re-injects into the new page by itself, so wait for it and retry this
+        // contact instead of failing the rest of the sync.
+        if (e instanceof WhatsAppUnavailableError) {
+          console.log(`[sync] WhatsApp page unavailable (${e.message}) — waiting for it to come back`);
+          const keepAlive = () =>
+            emitProgress({
+              progress: (index / googleContacts.length) * 100,
+              syncCount,
+              totalContacts: googleContacts.length,
+              isManualSync,
+            });
+          const recovered = await waitForWhatsAppPage(whatsappClient, WHATSAPP_RECOVERY_MS, keepAlive);
+          if (!recovered) {
+            // If WhatsApp itself is gone, stop and say so instead of "completing".
+            console.log("[sync] stopping — WhatsApp did not come back");
+            emitProgress({
+              progress: (index / googleContacts.length) * 100,
+              syncCount,
+              totalContacts: googleContacts.length,
+              error: `Lost connection to WhatsApp after syncing ${syncCount} photos. Please restart the process.`,
+              isManualSync,
+            });
+            const ws = currentWs();
+            if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+            return;
+          }
+          if (attempt < MAX_CONTACT_ATTEMPTS) {
+            console.log(`[sync] WhatsApp is back — retrying ${label}`);
             continue;
           }
-
-          if (message.accept) {
-            console.log(`[sync] UPDATE ${label} — manual sync accepted`);
-            await updateContactPhoto(gAuth, googleContact.id, photo);
-          } else {
-            console.log(`[sync] SKIP ${label} — manual sync rejected by user`);
-          }
-        } else {
-          console.log(`[sync] UPDATE ${label} — uploading WhatsApp photo`);
-          await updateContactPhoto(gAuth, googleContact.id, photo);
         }
-
-        syncCount++;
-
+        failedCount++;
+        console.error(`Error syncing contact ${googleContact.id}:`, e);
         break;
-      }
-    } catch (e) {
-      failedCount++;
-      console.error(`Error syncing contact ${googleContact.id}:`, e);
-      // If WhatsApp itself is gone, stop and say so instead of "completing".
-      if (e instanceof WhatsAppUnavailableError && ++consecutiveUnavailable >= 3) {
-        emitProgress({
-          progress: (index / googleContacts.length) * 100,
-          syncCount,
-          totalContacts: googleContacts.length,
-          error: `Lost connection to WhatsApp after syncing ${syncCount} photos. Please restart the process.`,
-          isManualSync,
-        });
-        return;
       }
     }
 

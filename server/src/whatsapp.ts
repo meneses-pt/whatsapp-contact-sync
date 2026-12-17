@@ -206,6 +206,41 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * Wait until the WhatsApp Web page is usable again after a reload/navigation.
+ * whatsapp-web.js re-injects itself into the new page on its own; we poll until
+ * its store and WhatsApp's module system are back. `onTick` runs between polls
+ * (used to keep the browser's progress view alive). Returns false on timeout.
+ */
+export async function waitForWhatsAppPage(
+  client: Client,
+  timeoutMs: number,
+  onTick?: () => void
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const ready = await withTimeout<boolean>(
+        (client as any).pupPage.evaluate(() => {
+          const w = globalThis as any;
+          return (
+            typeof w.WWebJS !== "undefined" &&
+            typeof w.require === "function" &&
+            !!w.require("WAWebCollections")?.Contact
+          );
+        }),
+        5000
+      );
+      if (ready) return true;
+    } catch (e) {
+      // Page still navigating / not injected yet — keep waiting.
+    }
+    onTick?.();
+    await sleep(3000);
+  }
+  return false;
+}
+
 const MAX_PROFILE_PIC_RETRIES = 3;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
