@@ -27,5 +27,8 @@
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vite": "^8.2.2",
     "vue-tsc": "^3.3.11"
+  },
+  "overrides": {
+    "postcss-selector-parser": "^6.1.5"
   }
 }
