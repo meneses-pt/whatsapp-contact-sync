@@ -83,6 +83,14 @@ export function initWhatsApp(id: string): Client {
 
   client.on("auth_failure", (msg) => { });
 
+  // whatsapp-web.js closes the browser itself on these, so log why.
+  client.on("change_state", (state) => {
+    console.log(`[wa] ${new Date().toISOString()} state changed: ${state}`);
+  });
+  client.on("disconnected", (reason) => {
+    console.log(`[wa] ${new Date().toISOString()} disconnected: ${reason}`);
+  });
+
   client.initialize().catch((e) => {
     console.error(
       "WhatsApp client initialization failed:",
@@ -219,6 +227,8 @@ export async function waitForWhatsAppPage(
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    // The browser itself is gone (client destroyed): nothing will come back.
+    if ((client as any).pupBrowser?.isConnected?.() === false) return false;
     try {
       const ready = await withTimeout<boolean>(
         (client as any).pupPage.evaluate(() => {

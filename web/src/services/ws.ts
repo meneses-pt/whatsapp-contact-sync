@@ -9,7 +9,10 @@ export const isWsReady: Deferred<boolean> = new Deferred();
 let eventHandlers: { [eventType: string]: HandlerFunction } = {};
 
 export async function initWs(): Promise<void> {
-  if (WS && WS.readyState === WebSocket.OPEN) {
+  if (
+    WS &&
+    (WS.readyState === WebSocket.OPEN || WS.readyState === WebSocket.CONNECTING)
+  ) {
     return;
   }
 
@@ -23,11 +26,11 @@ export async function initWs(): Promise<void> {
     isWsReady.resolve(true);
   };
 
+  // An error is always followed by a close, which reconnects. Reconnecting
+  // here too opened two sockets per failure, leaving duplicate sockets whose
+  // later close could tear down the server-side session.
   WS.onerror = (wsEvent) => {
     console.error(`WS error - ${wsEvent}`);
-    setTimeout(() => {
-      initWs();
-    }, errorTimeout);
   };
 
   WS.onclose = () => {

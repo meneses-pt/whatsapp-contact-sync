@@ -20,6 +20,7 @@ const router = express.Router({ mergeParams: true });
 patch(router);
 
 export async function cleanupSession(sessionID: string): Promise<void> {
+  console.log(`[session] ${new Date().toISOString()} cleaning up session (destroying WhatsApp client)`);
   if (getFromCache(sessionID, "whatsapp") !== undefined) {
     try {
       const client = getFromCache(sessionID, "whatsapp");
@@ -38,7 +39,17 @@ function cleanup(sessionID: string) {
     This is done with a timeout to prevent cleanup on websocket disconnect
       and re-connect (for example, during a page refresh).
   */
+  // Only one pending cleanup per session: a stray handle that gets overwritten
+  // here could never be cancelled and would destroy a live session later.
+  const pending = getFromCache(sessionID, "cleanup");
+  if (pending !== undefined) clearTimeout(pending);
+
   const timeout = setTimeout(() => {
+    deleteFromCache(sessionID, "cleanup");
+    // A socket that closes after its replacement opened (reconnect races, a
+    // duplicate socket) must not tear down a session that is still connected.
+    const ws: WebSocket | undefined = getFromCache(sessionID, "ws");
+    if (ws && ws.readyState === ws.OPEN) return;
     void cleanupSession(sessionID);
   }, 5 * 60 * 1000); // 5 minutes.
 
